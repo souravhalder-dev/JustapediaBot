@@ -143,6 +143,31 @@ export default function SportsStatsBotDashboard() {
     return () => clearInterval(t);
   }, [fetchStatus]);
 
+  // Continuous serverless execution loop while BOT ON is active
+  useEffect(() => {
+    const running = Boolean(data?.settings?.is_running && !data?.settings?.emergency_stop);
+    if (!running || !sessionToken) return;
+
+    let cancelled = false;
+    const stepTimer = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        await fetch("/api/sports-bot/execute-step", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${sessionToken}` },
+        });
+        if (!cancelled) await fetchStatus();
+      } catch {
+        // ignore transient step errors
+      }
+    }, 5000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(stepTimer);
+    };
+  }, [data?.settings?.is_running, data?.settings?.emergency_stop, sessionToken, fetchStatus]);
+
   const sendControl = async (action: string, extra: Record<string, any> = {}) => {
     if (!sessionToken) return;
     setBusyAction(action);

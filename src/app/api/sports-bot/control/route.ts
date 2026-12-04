@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAuthorizedUser } from "@/lib/api-guard";
 import { forwardToSportsBackend, getSportsPool } from "@/lib/sports-db";
+import { enqueueAllSportsPlayers, processSportsJobBatch, runSportsDiscovery } from "@/lib/sports-runner";
 
 export const dynamic = "force-dynamic";
 
@@ -75,11 +76,39 @@ export async function POST(req: NextRequest) {
       cookies: action === "bot_on" ? auth.session.cookies : undefined,
     });
 
-    if (!backendRes.ok && ["scan_new", "full_scan", "sync_all"].includes(action)) {
-      await pool.query(
-        "INSERT INTO bot_activity_logs (level, stage, message) VALUES ('warn', 'control', $1)",
-        [`Control '${action}' queued by @${operator}. Python worker backend not reachable at configured URL.`]
-      );
+    if (!backendRes.ok) {
+      let sessionToken = req.cookies.get("justapedia_session")?.value || "";
+      if (!sessionToken) {
+        const ah = req.headers.get("Authorization") || req.headers.get("authorization") || "";
+        if (ah.startsWith("Bearer ")) sessionToken = ah.slice(7).trim();
+      }
+
+      if (action === "scan_new") {
+        const discovered = await runSportsDiscovery(body?.sport_slug || null, 4);
+        return NextResponse.json({ success: true, action, backend_synced: false, discovered });
+      }
+      if (action === "full_scan") {
+        const discovered = await runSportsDiscovery(body?.sport_slug || null, 8);
+        return NextResponse.json({ success: true, action, backend_synced: false, discovered });
+      }
+      if (action === "sync_all") {
+        const queued = await enqueueAllSportsPlayers();
+        return NextResponse.json({ success: true, action, backend_synced: false, queued });
+      }
+      if (action === "bot_on") {
+        await pool.query(
+          "INSERT INTO bot_activity_logs (level, stage, message) VALUES ('success', 'control', $1)",
+          [`BOT ON activated by @${operator} (Serverless runner active).`]
+        );
+        const batch = await processSportsJobBatch(operator, sessionToken, 2);
+        return NextResponse.json({ success: true, action, backend_synced: false, batch });
+      }
+      if (action === "bot_off" || action === "emergency_stop") {
+        await pool.query(
+          "INSERT INTO bot_activity_logs (level, stage, message) VALUES ('warn', 'control', $1)",
+          [`${action === "emergency_stop" ? "EMERGENCY STOP" : "BOT OFF"} triggered by @${operator}.`]
+        );
+      }
     }
 
     return NextResponse.json({
