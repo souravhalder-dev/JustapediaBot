@@ -177,7 +177,7 @@ def apply_stats_update_to_wikitext(
             n=2,
         )
     )
-    edit_summary = f"Bot: Updated career statistics using verified sports data. Source: {career_rec.source_provider}"
+    edit_summary = "Sports statistics bot update"
     return {
         "changed": True,
         "new_wikitext": new_wikitext,

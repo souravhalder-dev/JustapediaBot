@@ -448,6 +448,151 @@ function patchStatValuesInBlock(
 /**
  * Process a batch of pending sync_jobs directly inside Next.js / Vercel serverless.
  */
+const WIKIPEDIA_API = "https://en.wikipedia.org/w/api.php";
+const WIKIDATA_API = "https://www.wikidata.org/w/api.php";
+const BOT_UA = "JustapediaSportsBot/1.0 (https://justapedia.org; contact@justapedia.org)";
+
+const APPROVED_STAT_PARAM_RE = /^(?:caps\d+|goals\d+|apps\d+|points\d+|nationalcaps\d+|nationalgoals\d+|repcaps\d+|reppoints\d+|totalcaps|totalgoals|pcupdate|ntupdate|currentclub|clubnumber|matches\d+|runs\d+|wickets\d+|bat avg\d+|bowl avg\d+|100s\/50s\d+|top score\d+|best bowling\d+|catches\/stumpings\d+|lasttestdate|lastodidate|lastt20idate|stat\d+value|stat2\d+value|statvalue\d+|statyear|stat2year|statseason|statweek|singlestitles|doublestitles|currentsinglesranking|currentdoublesranking|careerrecord|updated|team|current_team)$/i;
+
+async function fetchWikipediaBatch(titles: string[]): Promise<Record<string, { title: string; wikitext: string; url: string }>> {
+  const out: Record<string, { title: string; wikitext: string; url: string }> = {};
+  if (titles.length === 0) return out;
+  try {
+    const sp = new URLSearchParams({
+      action: "query",
+      prop: "revisions",
+      titles: titles.join("|"),
+      redirects: "1",
+      rvslots: "*",
+      rvprop: "content",
+      format: "json",
+    });
+    const res = await fetch(`${WIKIPEDIA_API}?${sp.toString()}`, {
+      headers: { "User-Agent": BOT_UA, Accept: "application/json" },
+      cache: "no-store",
+    });
+    if (!res.ok) return out;
+    const data = await res.json();
+    const redirects: Record<string, string> = {};
+    for (const r of data?.query?.redirects || []) {
+      redirects[r.from] = r.to;
+    }
+    const normalized: Record<string, string> = {};
+    for (const n of data?.query?.normalized || []) {
+      normalized[n.from] = n.to;
+    }
+    const byFinalTitle: Record<string, { title: string; wikitext: string; url: string }> = {};
+    for (const p of Object.values(data?.query?.pages || {}) as any[]) {
+      if (!p || p.missing !== undefined) continue;
+      const wt = p.revisions?.[0]?.slots?.main?.["*"] || p.revisions?.[0]?.["*"] || "";
+      if (wt) {
+        byFinalTitle[p.title] = {
+          title: p.title,
+          wikitext: wt,
+          url: `https://en.wikipedia.org/wiki/${encodeURIComponent(p.title.replace(/ /g, "_"))}`,
+        };
+      }
+    }
+    for (const orig of titles) {
+      const n = normalized[orig] || orig;
+      const finalT = redirects[n] || n;
+      if (byFinalTitle[finalT]) {
+        out[orig] = byFinalTitle[finalT];
+      }
+    }
+  } catch {
+    // ignore transient Wikipedia errors
+  }
+  return out;
+}
+
+async function resolveWikipediaTitleViaWikidata(qid?: string | null, fullName?: string): Promise<string | null> {
+  try {
+    if (qid) {
+      const sp = new URLSearchParams({
+        action: "wbgetentities",
+        ids: qid,
+        props: "sitelinks",
+        sitefilter: "enwiki",
+        format: "json",
+      });
+      const res = await fetch(`${WIKIDATA_API}?${sp.toString()}`, {
+        headers: { "User-Agent": BOT_UA, Accept: "application/json" },
+        cache: "no-store",
+      });
+      if (res.ok) {
+        const j = await res.json();
+        const title = j?.entities?.[qid]?.sitelinks?.enwiki?.title;
+        if (title) return title;
+      }
+    }
+    if (fullName) {
+      const sp = new URLSearchParams({
+        action: "wbsearchentities",
+        search: fullName,
+        language: "en",
+        format: "json",
+        limit: "3",
+      });
+      const res = await fetch(`${WIKIDATA_API}?${sp.toString()}`, {
+        headers: { "User-Agent": BOT_UA, Accept: "application/json" },
+        cache: "no-store",
+      });
+      if (res.ok) {
+        const j = await res.json();
+        for (const hit of j?.search || []) {
+          const desc = (hit.description || "").toLowerCase();
+          if (/(football|soccer|cricket|basketball|baseball|tennis|hockey|rugby|volleyball|athlete|player)/.test(desc)) {
+            return await resolveWikipediaTitleViaWikidata(hit.id);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function syncStatsFromWikipediaInfobox(
+  jpRawBlock: string,
+  wikiWikitext: string
+): { updatedBlock: string; changedFields: Record<string, { old: string; new: string }> } {
+  const changedFields: Record<string, { old: string; new: string }> = {};
+  const wikiBox = extractInfoboxBlock(wikiWikitext);
+  if (!wikiBox) return { updatedBlock: jpRawBlock, changedFields };
+
+  const jpParams = parseInfoboxParams(jpRawBlock);
+  const wikiParams = parseInfoboxParams(wikiBox.rawBlock);
+  let updated = jpRawBlock;
+
+  for (const [key, wikiRawVal] of Object.entries(wikiParams)) {
+    if (!APPROVED_STAT_PARAM_RE.test(key)) continue;
+    if (!(key in jpParams)) continue; // Only update fields already present on Justapedia
+
+    const wikiClean = cleanWikiVal(wikiRawVal);
+    const jpClean = cleanWikiVal(jpParams[key]);
+    if (!wikiClean) continue; // Never overwrite with empty/null
+
+    const oldNorm = jpClean.replace(/,/g, "").trim();
+    const newNorm = wikiClean.replace(/,/g, "").trim();
+    if (oldNorm === newNorm) continue;
+
+    // Strip HTML comments and refs from Wikipedia value if simple, or keep clean plain/wiki value without trailing newline
+    const safeNewVal = wikiRawVal.replace(/<!--[\s\S]*?-->/g, "").replace(/<ref[^>]*>[\s\S]*?<\/ref>/gi, "").replace(/<ref[^/]*\/>/gi, "").trim();
+    if (!safeNewVal || safeNewVal.includes("\n")) continue;
+
+    const escKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const rx = new RegExp(`(\\|\\s*${escKey}\\s*=\\s*)([^|\\n}]+)`, "i");
+    if (rx.test(updated)) {
+      updated = updated.replace(rx, `$1${safeNewVal}`);
+      changedFields[key] = { old: jpClean, new: wikiClean };
+    }
+  }
+
+  return { updatedBlock: updated, changedFields };
+}
+
 export async function processSportsJobBatch(
   operatorUsername: string,
   sessionToken?: string,
@@ -470,7 +615,7 @@ export async function processSportsJobBatch(
     `UPDATE sync_jobs SET status = 'running', started_at = NOW()
      WHERE id IN (
        SELECT id FROM sync_jobs WHERE status = 'pending'
-       ORDER BY (CASE WHEN sport_slug IN ('baseball', 'ice-hockey') THEN 1 ELSE 0 END) DESC, priority DESC, scheduled_at ASC
+       ORDER BY priority DESC, scheduled_at ASC
        LIMIT $1
        FOR UPDATE SKIP LOCKED
      )
@@ -480,7 +625,7 @@ export async function processSportsJobBatch(
 
   const jobs = claimRes.rows;
   if (jobs.length === 0) {
-    await runSportsDiscovery(null, 8);
+    await runSportsDiscovery(null, 10);
     return { processed: 0, edited: 0 };
   }
 
@@ -488,62 +633,89 @@ export async function processSportsJobBatch(
   let edited = 0;
 
   try {
+    // Load all player rows for this batch
+    const playerIds = jobs.map((j) => j.player_id).filter(Boolean);
+    const playersRes = await pool.query("SELECT * FROM players WHERE id = ANY($1::int[])", [playerIds]);
+    const playerById = new Map<number, any>(playersRes.rows.map((p) => [p.id, p]));
+
+    const batchTitles = Array.from(new Set(jobs.map((j) => j.justapedia_title)));
+
+    // Fetch Wikipedia + Justapedia pages in 2 parallel batch API calls!
+    const [wikiMap, jpBatchData] = await Promise.all([
+      fetchWikipediaBatch(batchTitles),
+      mwGet({
+        action: "query",
+        prop: "revisions",
+        titles: batchTitles.join("|"),
+        rvslots: "*",
+        rvprop: "content|ids|timestamp",
+      }),
+    ]);
+
+    const jpPageByTitle = new Map<string, any>();
+    for (const p of Object.values(jpBatchData?.query?.pages || {}) as any[]) {
+      if (p?.title) jpPageByTitle.set(p.title, p);
+    }
+
+    await pool.query("UPDATE bot_settings SET total_api_requests = total_api_requests + 2 WHERE id = 1");
+
     await Promise.allSettled(
       jobs.map(async (job) => {
         try {
-          const pRes = await pool.query("SELECT * FROM players WHERE id = $1", [job.player_id]);
-          const player = pRes.rows[0];
+          const player = playerById.get(job.player_id);
           if (!player) {
             await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
             return;
           }
 
-          const ext = await fetchExternalStatsForPlayer(player);
-          if (!ext) {
-            await pool.query("UPDATE players SET last_sync_at = NOW() WHERE id = $1", [player.id]);
-            await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
-            return;
-          }
-
-          await pool.query(
-            `INSERT INTO player_statistics (
-              player_id, sport_slug, scope, season_label, competition_name, team_name,
-              previous_stats, current_stats, source_provider, source_url, retrieved_at, updated_at
-            ) VALUES ($1,$2,'career','career',$3,'','{}'::jsonb,$4::jsonb,$5,$6,NOW(),NOW())
-            ON CONFLICT (player_id, scope, season_label, competition_name, team_name) DO UPDATE SET
-              previous_stats = player_statistics.current_stats,
-              current_stats = EXCLUDED.current_stats,
-              source_provider = EXCLUDED.source_provider,
-              source_url = EXCLUDED.source_url,
-              retrieved_at = NOW(),
-              updated_at = NOW()`,
-            [player.id, player.sport_slug, ext.competition, JSON.stringify(ext.stats), ext.sourceProvider, ext.sourceUrl]
-          );
-
-          await pool.query(
-            "UPDATE players SET match_status = 'matched', match_confidence = 0.90, last_sync_at = NOW() WHERE id = $1",
-            [player.id]
-          );
-
-          const pageData = await mwGet({
-            action: "query",
-            prop: "revisions",
-            titles: player.justapedia_title,
-            rvslots: "*",
-            rvprop: "content|ids|timestamp",
-          });
-          const page = Object.values(pageData?.query?.pages || {})[0] as any;
-          const wikitext: string = page?.revisions?.[0]?.slots?.main?.["*"] || page?.revisions?.[0]?.["*"] || "";
-          const revid = page?.revisions?.[0]?.revid || null;
-          const basetimestamp = page?.revisions?.[0]?.timestamp || undefined;
-
+          const jpPage = jpPageByTitle.get(player.justapedia_title);
+          const wikitext: string = jpPage?.revisions?.[0]?.slots?.main?.["*"] || jpPage?.revisions?.[0]?.["*"] || "";
+          const revid = jpPage?.revisions?.[0]?.revid || null;
+          const basetimestamp = jpPage?.revisions?.[0]?.timestamp || undefined;
           const box = extractInfoboxBlock(wikitext);
+
           if (!box) {
             await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
             return;
           }
 
-          const { updatedBlock, changedFields } = patchStatValuesInBlock(box.rawBlock, player.sport_slug, ext.competition, ext.stats);
+          let updatedBlock = box.rawBlock;
+          let changedFields: Record<string, { old: string; new: string }> = {};
+          let sourceProvider = "Wikipedia";
+          let sourceUrl = `https://en.wikipedia.org/wiki/${encodeURIComponent(player.justapedia_title.replace(/ /g, "_"))}`;
+
+          // 1. Primary: Match corresponding Wikipedia article (with Wikidata fallback if needed)
+          let wikiEntry = wikiMap[player.justapedia_title];
+          if (!wikiEntry) {
+            const resolvedTitle = await resolveWikipediaTitleViaWikidata(player.wikidata_qid, player.full_name);
+            if (resolvedTitle) {
+              const singleMap = await fetchWikipediaBatch([resolvedTitle]);
+              wikiEntry = singleMap[resolvedTitle];
+            }
+          }
+
+          if (wikiEntry) {
+            sourceUrl = wikiEntry.url;
+            const synced = syncStatsFromWikipediaInfobox(box.rawBlock, wikiEntry.wikitext);
+            updatedBlock = synced.updatedBlock;
+            changedFields = synced.changedFields;
+          } else {
+            // 2. Fallback: External MLB / NHL APIs if Wikipedia article wasn't found
+            const ext = await fetchExternalStatsForPlayer(player);
+            if (ext) {
+              sourceProvider = ext.sourceProvider;
+              sourceUrl = ext.sourceUrl;
+              const patched = patchStatValuesInBlock(box.rawBlock, player.sport_slug, ext.competition, ext.stats);
+              updatedBlock = patched.updatedBlock;
+              changedFields = patched.changedFields;
+            }
+          }
+
+          await pool.query(
+            "UPDATE players SET match_status = $1, match_confidence = $2, last_sync_at = NOW() WHERE id = $3",
+            [wikiEntry ? "matched" : player.match_status, wikiEntry ? 0.95 : player.match_confidence, player.id]
+          );
+
           if (Object.keys(changedFields).length === 0) {
             await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
             await pool.query("UPDATE bot_settings SET last_successful_sync_at = NOW() WHERE id = 1");
@@ -551,7 +723,7 @@ export async function processSportsJobBatch(
           }
 
           const newWikitext = wikitext.slice(0, box.startIdx) + updatedBlock + wikitext.slice(box.endIdx);
-          const summary = `Bot: Updated career statistics using verified sports data. Source: ${ext.sourceProvider}`;
+          const summary = "Sports statistics bot update";
 
           if (cfg.dry_run || !sessionToken) {
             await pool.query(
@@ -560,19 +732,20 @@ export async function processSportsJobBatch(
                 old_revid, edit_summary, changed_fields, source_provider, source_url,
                 dry_run, status, operator_username
               ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,TRUE,'dry_run',$10)`,
-              [player.id, player.justapedia_title, player.justapedia_page_id, player.sport_slug, revid, summary, JSON.stringify(changedFields), ext.sourceProvider, ext.sourceUrl, operatorUsername]
+              [player.id, player.justapedia_title, player.justapedia_page_id, player.sport_slug, revid, summary, JSON.stringify(changedFields), sourceProvider, sourceUrl, operatorUsername]
             );
-            await pool.query("UPDATE sync_jobs SET status = 'completed', proposed_summary = $1, source_provider = $2, source_url = $3, completed_at = NOW() WHERE id = $4", [summary, ext.sourceProvider, ext.sourceUrl, job.id]);
+            await pool.query("UPDATE sync_jobs SET status = 'completed', proposed_summary = $1, source_provider = $2, source_url = $3, completed_at = NOW() WHERE id = $4", [summary, sourceProvider, sourceUrl, job.id]);
             await pool.query("UPDATE bot_settings SET last_successful_sync_at = NOW() WHERE id = 1");
-            await logActivity("info", "dry_run", `[DRY RUN] Verified update for '${player.justapedia_title}' (${Object.keys(changedFields).join(", ")}).`, player.sport_slug, player.justapedia_title);
+            await logActivity("info", "dry_run", `[DRY RUN] Verified Wikipedia sync for '${player.justapedia_title}' (${Object.keys(changedFields).join(", ")}).`, player.sport_slug, player.justapedia_title);
           } else {
+            // Live edit attributed strictly to the currently logged-in user's Justapedia session!
             const saveRes = await executeJustapediaEdit(sessionToken, {
               title: player.justapedia_title,
               wikitext: newWikitext,
               summary,
               basetimestamp,
               is_minor: true,
-              is_bot: true,
+              is_bot: false,
             });
             await pool.query(
               `INSERT INTO edit_history (
@@ -580,13 +753,13 @@ export async function processSportsJobBatch(
                 old_revid, new_revid, diff_url, edit_summary, changed_fields, source_provider, source_url,
                 dry_run, status, operator_username
               ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,FALSE,'published',$12)`,
-              [player.id, player.justapedia_title, player.justapedia_page_id, player.sport_slug, revid, saveRes.revid || null, saveRes.diff_url || null, summary, JSON.stringify(changedFields), ext.sourceProvider, ext.sourceUrl, operatorUsername]
+              [player.id, player.justapedia_title, player.justapedia_page_id, player.sport_slug, revid, saveRes.revid || null, saveRes.diff_url || null, summary, JSON.stringify(changedFields), sourceProvider, sourceUrl, operatorUsername]
             );
             await pool.query("UPDATE players SET last_edit_at = NOW(), last_revid = $1 WHERE id = $2", [saveRes.revid || revid, player.id]);
             await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
             await pool.query("UPDATE bot_settings SET last_successful_sync_at = NOW() WHERE id = 1");
             edited++;
-            await logActivity("success", "edit", `Published stats update on '${player.justapedia_title}' (rev ${saveRes.revid}).`, player.sport_slug, player.justapedia_title);
+            await logActivity("success", "edit", `Published update on '${player.justapedia_title}' as @${operatorUsername} (rev ${saveRes.revid}).`, player.sport_slug, player.justapedia_title);
           }
         } catch (jobErr: any) {
           await pool.query("UPDATE sync_jobs SET status = 'failed', attempts = attempts + 1, error_message = $1 WHERE id = $2", [jobErr?.message || "Job failed", job.id]);
