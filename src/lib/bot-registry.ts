@@ -103,6 +103,29 @@ export const AVAILABLE_BOTS: BotDefinition[] = [
     enabled: false,
     route: "/bots/category-maintenance-bot",
   },
+  {
+    number: 5,
+    id: "sports-stats-bot",
+    name: "Universal Sports Statistics Bot",
+    tagline: "Multi-Sport Player Discovery, Verification & Infobox Sync",
+    version: "v1.0.0",
+    description: "Discovers sports player articles across Justapedia, matches players via Wikidata & official sports APIs, validates career/seasonal stats, and surgically updates infoboxes.",
+    category: "Sports & Statistics",
+    capabilities: [
+      "9+ sports: Football, Cricket, Basketball, Baseball, NFL, Tennis, Rugby, Hockey, Volleyball",
+      "Multi-signal player matching (Wikidata QID, DOB, team, nationality) with review queue",
+      "PostgreSQL persistence with continuous ON/OFF & Emergency STOP control",
+      "Surgical mwparserfromhell infobox updates with Dry-Run & diff preview",
+    ],
+    defaultConfig: {
+      dryRun: true,
+      pollIntervalSeconds: 15,
+      maxConcurrentWorkers: 4,
+    },
+    iconName: "Trophy",
+    enabled: true,
+    route: "/bots/sports-stats-bot",
+  },
 ];
 
 export function getActiveBots(): BotDefinition[] {

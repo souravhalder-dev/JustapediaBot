@@ -1,0 +1,1 @@
+"""Justapedia MediaWiki API integration."""

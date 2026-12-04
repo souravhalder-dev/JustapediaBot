@@ -25,6 +25,7 @@ import {
   KeyRound,
   RefreshCw,
   AlertTriangle,
+  Trophy,
 } from "lucide-react";
 
 function HomeContent() {
@@ -52,6 +53,21 @@ function HomeContent() {
 
   const [isToggling, setIsToggling] = useState(false);
 
+  // Live status for Universal Sports Statistics Bot
+  const [sportsState, setSportsState] = useState<{
+    is_running: boolean;
+    emergency_stop: boolean;
+    total_players_discovered: number;
+    total_articles_updated: number;
+    pending_updates: number;
+  }>({
+    is_running: false,
+    emergency_stop: false,
+    total_players_discovered: 0,
+    total_articles_updated: 0,
+    pending_updates: 0,
+  });
+
   // Poll server state ONLY when authenticated with Bot or Admin rights
   useEffect(() => {
     if (!user || !sessionToken || (!user.is_bot && !user.is_admin)) {
@@ -60,12 +76,18 @@ function HomeContent() {
 
     const fetchStatus = async () => {
       try {
-        const res = await fetch("/api/bot/status?botId=internet-bot", {
-          headers: { Authorization: `Bearer ${sessionToken}` },
-          cache: "no-store",
-        });
-        if (res.ok) {
-          const data = await res.json();
+        const [iaRes, spRes] = await Promise.all([
+          fetch("/api/bot/status?botId=internet-bot", {
+            headers: { Authorization: `Bearer ${sessionToken}` },
+            cache: "no-store",
+          }),
+          fetch("/api/sports-bot/status", {
+            headers: { Authorization: `Bearer ${sessionToken}` },
+            cache: "no-store",
+          }),
+        ]);
+        if (iaRes.ok) {
+          const data = await iaRes.json();
           setRunnerState({
             status: data.status,
             currentCycleEdits: data.currentCycleEdits,
@@ -75,15 +97,51 @@ function HomeContent() {
             cooldownRemainingSeconds: data.cooldownRemainingSeconds || 0,
           });
         }
+        if (spRes.ok) {
+          const sdata = await spRes.json();
+          setSportsState({
+            is_running: Boolean(sdata.settings?.is_running),
+            emergency_stop: Boolean(sdata.settings?.emergency_stop),
+            total_players_discovered: sdata.metrics?.total_players_discovered ?? 0,
+            total_articles_updated: sdata.metrics?.total_articles_updated ?? 0,
+            pending_updates: sdata.metrics?.pending_updates ?? 0,
+          });
+        }
       } catch {
         // ignore
       }
     };
 
     fetchStatus();
-    const timer = setInterval(fetchStatus, 1500);
+    const timer = setInterval(fetchStatus, 2000);
     return () => clearInterval(timer);
   }, [user, sessionToken]);
+
+  const handleSportsToggle = async (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!user || !sessionToken) {
+      openAuthModal();
+      return;
+    }
+    setIsToggling(true);
+    try {
+      const action = sportsState.is_running && !sportsState.emergency_stop ? "bot_off" : "bot_on";
+      await fetch("/api/sports-bot/control", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({ action }),
+      });
+      setSportsState((prev) => ({ ...prev, is_running: action === "bot_on", emergency_stop: false }));
+    } catch (err) {
+      console.error("Sports toggle error:", err);
+    } finally {
+      setIsToggling(false);
+    }
+  };
 
   const handleQuickToggle = async (e: React.MouseEvent) => {
     e.preventDefault();
@@ -292,127 +350,154 @@ function HomeContent() {
 
         {/* Bot Cards Grid */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {activeBots.map((bot) => (
-            <div
-              key={bot.id}
-              className="group relative rounded-2xl bg-slate-900 border border-slate-800 hover:border-indigo-500/50 shadow-xl hover:shadow-2xl hover:shadow-indigo-950/30 transition-all duration-300 flex flex-col justify-between overflow-hidden"
-            >
-              {/* Card Top Accent */}
-              <div className="h-1.5 w-full bg-gradient-to-r from-indigo-500 via-indigo-400 to-emerald-400" />
+          {activeBots.map((bot) => {
+            const isSportsBot = bot.id === "sports-stats-bot";
+            const cardRunning = isSportsBot ? sportsState.is_running && !sportsState.emergency_stop : isRunning;
+            const cardPaused = isSportsBot ? false : isPaused;
 
-              <div className="p-6 space-y-5">
-                {/* Title & Status */}
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <div className="w-11 h-11 rounded-xl bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400 group-hover:scale-105 transition">
-                      <ShieldCheck className="w-6 h-6" />
+            return (
+              <div
+                key={bot.id}
+                className="group relative rounded-2xl bg-slate-900 border border-slate-800 hover:border-indigo-500/50 shadow-xl hover:shadow-2xl hover:shadow-indigo-950/30 transition-all duration-300 flex flex-col justify-between overflow-hidden"
+              >
+                {/* Card Top Accent */}
+                <div className="h-1.5 w-full bg-gradient-to-r from-indigo-500 via-indigo-400 to-emerald-400" />
+
+                <div className="p-6 space-y-5">
+                  {/* Title & Status */}
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-11 h-11 rounded-xl bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400 group-hover:scale-105 transition">
+                        {isSportsBot ? <Trophy className="w-6 h-6 text-emerald-400" /> : <ShieldCheck className="w-6 h-6" />}
+                      </div>
+                      <div>
+                        <h3 className="text-lg font-bold text-white group-hover:text-indigo-300 transition">
+                          {bot.name}
+                        </h3>
+                        <span className="text-[11px] text-slate-400 block font-mono">
+                          {bot.version} &bull; {bot.category}
+                        </span>
+                      </div>
                     </div>
-                    <div>
-                      <h3 className="text-lg font-bold text-white group-hover:text-indigo-300 transition">
-                        {bot.name}
-                      </h3>
-                      <span className="text-[11px] text-slate-400 block font-mono">
-                        {bot.version} &bull; {bot.category}
+
+                    {/* Status Pill */}
+                    <div
+                      className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-bold ${
+                        cardRunning
+                          ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-400"
+                          : cardPaused
+                          ? "bg-amber-500/10 border-amber-500/30 text-amber-300"
+                          : "bg-slate-800 border-slate-700 text-slate-400"
+                      }`}
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          cardRunning
+                            ? "bg-emerald-400 animate-ping"
+                            : cardPaused
+                            ? "bg-amber-400 animate-pulse"
+                            : "bg-slate-500"
+                        }`}
+                      />
+                      <span>
+                        {cardRunning
+                          ? isSportsBot ? "BOT ON" : "RUNNING"
+                          : cardPaused
+                          ? `PAUSED (${runnerState.cooldownRemainingSeconds}s)`
+                          : isSportsBot ? "BOT OFF" : "STOPPED"}
                       </span>
                     </div>
                   </div>
 
-                  {/* Status Pill */}
-                  <div
-                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-bold ${
-                      isRunning
-                        ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-400"
-                        : isPaused
-                        ? "bg-amber-500/10 border-amber-500/30 text-amber-300"
-                        : "bg-slate-800 border-slate-700 text-slate-400"
-                    }`}
-                  >
-                    <span
-                      className={`w-2 h-2 rounded-full ${
-                        isRunning
-                          ? "bg-emerald-400 animate-ping"
-                          : isPaused
-                          ? "bg-amber-400 animate-pulse"
-                          : "bg-slate-500"
-                      }`}
-                    />
-                    <span>
-                      {isRunning
-                        ? "RUNNING"
-                        : isPaused
-                        ? `PAUSED (${runnerState.cooldownRemainingSeconds}s)`
-                        : "STOPPED"}
-                    </span>
-                  </div>
-                </div>
+                  {/* Description */}
+                  <p className="text-slate-300 text-xs leading-relaxed line-clamp-3">
+                    {bot.description}
+                  </p>
 
-                {/* Description */}
-                <p className="text-slate-300 text-xs leading-relaxed line-clamp-3">
-                  {bot.description}
-                </p>
-
-                {/* Quick Metrics */}
-                <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-800/80 text-xs">
-                  <div className="p-2.5 rounded-lg bg-slate-950/60 border border-slate-800">
-                    <span className="text-[10px] text-slate-400 block uppercase font-medium">Total Edits</span>
-                    <span className="font-bold text-white font-mono text-sm">{runnerState.totalEdits}</span>
-                  </div>
-                  <div className="p-2.5 rounded-lg bg-slate-950/60 border border-slate-800">
-                    <span className="text-[10px] text-slate-400 block uppercase font-medium">Checked</span>
-                    <span className="font-bold text-indigo-300 font-mono text-sm">{runnerState.totalChecked}</span>
-                  </div>
-                  <div className="p-2.5 rounded-lg bg-slate-950/60 border border-slate-800">
-                    <span className="text-[10px] text-slate-400 block uppercase font-medium">Cycle Edits</span>
-                    <span className="font-bold text-emerald-400 font-mono text-sm">
-                      {runnerState.currentCycleEdits}/100
-                    </span>
-                  </div>
-                </div>
-
-                {/* Quick Info Bar */}
-                <div className="text-[11px] text-slate-500 flex items-center justify-between">
-                  <span className="flex items-center gap-1">
-                    <Clock className="w-3.5 h-3.5" />
-                    <span>Cycle #{runnerState.cycleNumber} (100 edits + 60s pause)</span>
-                  </span>
-                </div>
-              </div>
-
-              {/* Action Footer */}
-              <div className="px-6 py-4 bg-slate-950/60 border-t border-slate-800 flex items-center justify-between gap-3">
-                <button
-                  onClick={handleQuickToggle}
-                  disabled={isToggling}
-                  className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition ${
-                    isRunning || isPaused
-                      ? "bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30"
-                      : "bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30"
-                  }`}
-                  title={isRunning || isPaused ? "Stop Bot" : "Start Bot"}
-                >
-                  {isRunning || isPaused ? (
-                    <>
-                      <Square className="w-3.5 h-3.5 fill-current" />
-                      <span>Stop</span>
-                    </>
+                  {/* Quick Metrics */}
+                  {isSportsBot ? (
+                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-800/80 text-xs">
+                      <div className="p-2.5 rounded-lg bg-slate-950/60 border border-slate-800">
+                        <span className="text-[10px] text-slate-400 block uppercase font-medium">Discovered</span>
+                        <span className="font-bold text-white font-mono text-sm">{sportsState.total_players_discovered}</span>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-950/60 border border-slate-800">
+                        <span className="text-[10px] text-slate-400 block uppercase font-medium">Updated</span>
+                        <span className="font-bold text-indigo-300 font-mono text-sm">{sportsState.total_articles_updated}</span>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-950/60 border border-slate-800">
+                        <span className="text-[10px] text-slate-400 block uppercase font-medium">Pending</span>
+                        <span className="font-bold text-emerald-400 font-mono text-sm">{sportsState.pending_updates}</span>
+                      </div>
+                    </div>
                   ) : (
-                    <>
-                      <Play className="w-3.5 h-3.5 fill-current" />
-                      <span>Start</span>
-                    </>
+                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-800/80 text-xs">
+                      <div className="p-2.5 rounded-lg bg-slate-950/60 border border-slate-800">
+                        <span className="text-[10px] text-slate-400 block uppercase font-medium">Total Edits</span>
+                        <span className="font-bold text-white font-mono text-sm">{runnerState.totalEdits}</span>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-950/60 border border-slate-800">
+                        <span className="text-[10px] text-slate-400 block uppercase font-medium">Checked</span>
+                        <span className="font-bold text-indigo-300 font-mono text-sm">{runnerState.totalChecked}</span>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-slate-950/60 border border-slate-800">
+                        <span className="text-[10px] text-slate-400 block uppercase font-medium">Cycle Edits</span>
+                        <span className="font-bold text-emerald-400 font-mono text-sm">
+                          {runnerState.currentCycleEdits}/100
+                        </span>
+                      </div>
+                    </div>
                   )}
-                </button>
 
-                <Link
-                  href={bot.route || `/bots/${bot.id}`}
-                  className="flex-1 flex items-center justify-center gap-2 py-2 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition shadow-lg shadow-indigo-900/30 group-hover:shadow-indigo-900/50"
-                >
-                  <span>Open Dedicated Dashboard</span>
-                  <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-1 transition-transform" />
-                </Link>
+                  {/* Quick Info Bar */}
+                  <div className="text-[11px] text-slate-500 flex items-center justify-between">
+                    <span className="flex items-center gap-1">
+                      <Clock className="w-3.5 h-3.5" />
+                      <span>
+                        {isSportsBot
+                          ? "9+ Sports • PostgreSQL Sync • Dry-Run & Live"
+                          : `Cycle #${runnerState.cycleNumber} (100 edits + 60s pause)`}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+
+                {/* Action Footer */}
+                <div className="px-6 py-4 bg-slate-950/60 border-t border-slate-800 flex items-center justify-between gap-3">
+                  <button
+                    onClick={isSportsBot ? handleSportsToggle : handleQuickToggle}
+                    disabled={isToggling}
+                    className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition ${
+                      cardRunning || cardPaused
+                        ? "bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30"
+                        : "bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30"
+                    }`}
+                    title={cardRunning || cardPaused ? "Stop Bot" : "Start Bot"}
+                  >
+                    {cardRunning || cardPaused ? (
+                      <>
+                        <Square className="w-3.5 h-3.5 fill-current" />
+                        <span>{isSportsBot ? "OFF" : "Stop"}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        <span>{isSportsBot ? "ON" : "Start"}</span>
+                      </>
+                    )}
+                  </button>
+
+                  <Link
+                    href={bot.route || `/bots/${bot.id}`}
+                    className="flex-1 flex items-center justify-center gap-2 py-2 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition shadow-lg shadow-indigo-900/30 group-hover:shadow-indigo-900/50"
+                  >
+                    <span>Open Dedicated Dashboard</span>
+                    <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-1 transition-transform" />
+                  </Link>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
 
           {/* Scalable Placeholder Card for Future Bots */}
           <div className="rounded-2xl border-2 border-dashed border-slate-800/80 p-6 flex flex-col items-center justify-center text-center space-y-3 min-h-[320px]">

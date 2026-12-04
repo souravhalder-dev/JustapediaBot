@@ -1,0 +1,18 @@
+services:
+  sports-bot-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.sports-bot
+    container_name: justapedia-sports-bot
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    env_file:
+      - .env.local
+    environment:
+      - PYTHONUNBUFFERED=1
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

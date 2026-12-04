@@ -150,7 +150,7 @@ export interface BotDefinition {
   tagline: string;
   version: string;
   description: string;
-  category: 'Citation & Links' | 'Biographical & Facts' | 'Content & Maintenance' | 'Formatting';
+  category: 'Citation & Links' | 'Biographical & Facts' | 'Content & Maintenance' | 'Formatting' | 'Sports & Statistics';
   capabilities: string[];
   defaultConfig: Record<string, any>;
   iconName: string;
