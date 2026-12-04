@@ -378,17 +378,24 @@ function patchStatValuesInBlock(
   const params = parseInfoboxParams(rawBlock);
   let updated = rawBlock;
 
+  const formatVal = (v: any): string => {
+    if (typeof v === "number" && Number.isInteger(v) && v >= 1000) {
+      return v.toLocaleString("en-US");
+    }
+    return String(v);
+  };
+
   const labelToVal = (lblRaw: string): string | null => {
     const lbl = cleanWikiVal(lblRaw).toLowerCase();
     if (lbl.includes("win") && lbl.includes("loss") && stats.wins != null && stats.losses != null) {
       return `${stats.wins}–${stats.losses}`;
     }
     if (lbl.includes("earned run average") || lbl === "era") return stats.era != null ? String(stats.era) : null;
-    if (lbl.includes("strikeout")) return stats.strikeouts != null ? String(stats.strikeouts) : null;
+    if (lbl.includes("strikeout")) return stats.strikeouts != null ? formatVal(stats.strikeouts) : null;
     if (lbl.includes("batting average")) return stats.batting_average != null ? String(stats.batting_average) : null;
-    if (lbl.includes("home run")) return stats.home_runs != null ? String(stats.home_runs) : null;
-    if (lbl.includes("runs batted in") || lbl === "rbi") return stats.rbis != null ? String(stats.rbis) : null;
-    if (lbl === "hits") return stats.hits != null ? String(stats.hits) : null;
+    if (lbl.includes("home run")) return stats.home_runs != null ? formatVal(stats.home_runs) : null;
+    if (lbl.includes("runs batted in") || lbl === "rbi") return stats.rbis != null ? formatVal(stats.rbis) : null;
+    if (lbl === "hits") return stats.hits != null ? formatVal(stats.hits) : null;
     return null;
   };
 
@@ -404,7 +411,10 @@ function patchStatValuesInBlock(
       const newVal = labelToVal(params[lblKey]);
       if (!newVal) continue;
       const oldClean = cleanWikiVal(params[valKey]);
-      if (oldClean !== newVal) {
+      // Compare numerically (ignore comma formatting differences like 1,276 vs 1276)
+      const oldNorm = oldClean.replace(/,/g, "").trim();
+      const newNorm = newVal.replace(/,/g, "").trim();
+      if (oldNorm !== newNorm) {
         const rx = new RegExp(`(\\|\\s*${valKey}\\s*=\\s*)([^|\\n}]+)`, "i");
         if (rx.test(updated)) {
           updated = updated.replace(rx, `$1${newVal}`);

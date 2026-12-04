@@ -294,8 +294,35 @@ export default function SportsStatsBotDashboard() {
               >
                 <OctagonAlert className="w-4 h-4" /> Emergency STOP
               </button>
+
+              {user?.username && (
+                <a
+                  href={`https://justapedia.org/wiki/Special:Contributions/${encodeURIComponent(user.username)}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-400 transition"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" /> User Contributions
+                </a>
+              )}
             </div>
           </div>
+
+          {isDryRun && (
+            <div className="px-4 py-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                <strong>Dry-Run Mode is active:</strong> Edits are simulated only and will not appear in your Justapedia{" "}
+                <strong>User contributions</strong> until you switch to <strong>LIVE PUBLISHING</strong>.
+              </span>
+              <button
+                onClick={() => sendControl("set_dry_run", { dry_run: false })}
+                disabled={busyAction !== null}
+                className="px-3 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold"
+              >
+                Switch to LIVE PUBLISHING
+              </button>
+            </div>
+          )}
 
           {notice && (
             <div className="px-4 py-3 rounded-xl bg-slate-900 border border-slate-700 text-sm text-slate-200 flex items-center justify-between">
