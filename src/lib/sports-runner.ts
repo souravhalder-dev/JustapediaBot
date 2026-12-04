@@ -152,99 +152,117 @@ async function logActivity(level: string, stage: string, message: string, sportS
 /**
  * Discover eligible sports player articles on Justapedia and enqueue sync jobs in PostgreSQL.
  */
-export async function runSportsDiscovery(sportFilter?: string | null, limitPerSport: number = 6): Promise<number> {
+export async function runSportsDiscovery(sportFilter?: string | null, limitPerSport: number = 10): Promise<number> {
   const pool = getSportsPool();
-  const sportsRes = sportFilter && sportFilter !== "all"
-    ? await pool.query("SELECT * FROM sports WHERE enabled = TRUE AND slug = $1", [sportFilter])
-    : await pool.query("SELECT * FROM sports WHERE enabled = TRUE ORDER BY id");
+  const [sportsRes, cfgRes] = await Promise.all([
+    sportFilter && sportFilter !== "all"
+      ? pool.query("SELECT * FROM sports WHERE enabled = TRUE AND slug = $1", [sportFilter])
+      : pool.query("SELECT * FROM sports WHERE enabled = TRUE ORDER BY id"),
+    pool.query("SELECT config FROM bot_settings WHERE id = 1"),
+  ]);
 
+  const savedConfig = (cfgRes.rows[0]?.config || {}) as Record<string, any>;
+  const tokens: Record<string, string> = { ...(savedConfig.discovery_tokens || {}) };
   let totalDiscovered = 0;
 
-  for (const sp of sportsRes.rows) {
-    const templates: string[] = Array.isArray(sp.infobox_templates) ? sp.infobox_templates : [];
-    const seen = new Set<string>();
-    const titles: string[] = [];
+  // Run sport discovery in parallel for high throughput
+  await Promise.allSettled(
+    sportsRes.rows.map(async (sp) => {
+      const templates: string[] = Array.isArray(sp.infobox_templates) ? sp.infobox_templates : [];
+      const seen = new Set<string>();
+      const titles: string[] = [];
 
-    for (const tpl of templates.slice(0, 1)) {
-      try {
-        const data = await mwGet({
-          action: "query",
-          list: "embeddedin",
-          eititle: tpl.startsWith("Template:") ? tpl : `Template:${tpl}`,
-          einamespace: "0",
-          eilimit: String(limitPerSport),
-        });
-        for (const item of data?.query?.embeddedin || []) {
-          if (item?.title && !seen.has(item.title)) {
-            seen.add(item.title);
-            titles.push(item.title);
+      for (const tpl of templates.slice(0, 1)) {
+        try {
+          const eiParams: Record<string, string> = {
+            action: "query",
+            list: "embeddedin",
+            eititle: tpl.startsWith("Template:") ? tpl : `Template:${tpl}`,
+            einamespace: "0",
+            eilimit: String(limitPerSport),
+          };
+          if (tokens[sp.slug]) {
+            eiParams.eicontinue = tokens[sp.slug];
           }
+          const data = await mwGet(eiParams);
+          const nextTok = data?.continue?.eicontinue;
+          if (nextTok) tokens[sp.slug] = nextTok;
+          else delete tokens[sp.slug];
+
+          for (const item of data?.query?.embeddedin || []) {
+            if (item?.title && !seen.has(item.title)) {
+              seen.add(item.title);
+              titles.push(item.title);
+            }
+          }
+        } catch (err: any) {
+          await logActivity("warn", "discovery", `Template query failed for ${tpl}: ${err?.message}`, sp.slug);
         }
-      } catch (err: any) {
-        await logActivity("warn", "discovery", `Template query failed for ${tpl}: ${err?.message}`, sp.slug);
       }
-    }
 
-    if (titles.length === 0) continue;
+      if (titles.length === 0) return;
 
-    // Fetch pages in batch (up to 10 titles at once)
-    const pageData = await mwGet({
-      action: "query",
-      prop: "revisions|pageprops",
-      titles: titles.slice(0, limitPerSport).join("|"),
-      rvslots: "*",
-      rvprop: "content|ids|timestamp",
-      ppprop: "wikibase_item",
-    });
+      const pageData = await mwGet({
+        action: "query",
+        prop: "revisions|pageprops",
+        titles: titles.slice(0, limitPerSport).join("|"),
+        rvslots: "*",
+        rvprop: "content|ids|timestamp",
+        ppprop: "wikibase_item",
+      });
 
-    await pool.query("UPDATE bot_settings SET total_api_requests = total_api_requests + 2, last_discovery_at = NOW() WHERE id = 1");
+      const pages = Object.values(pageData?.query?.pages || {}) as any[];
+      for (const p of pages) {
+        if (!p || p.pageid <= 0 || p.missing !== undefined) continue;
+        const wikitext: string = p.revisions?.[0]?.slots?.main?.["*"] || p.revisions?.[0]?.["*"] || "";
+        const box = extractInfoboxBlock(wikitext);
+        if (!box) continue;
 
-    const pages = Object.values(pageData?.query?.pages || {}) as any[];
-    for (const p of pages) {
-      if (!p || p.pageid <= 0 || p.missing !== undefined) continue;
-      const wikitext: string = p.revisions?.[0]?.slots?.main?.["*"] || p.revisions?.[0]?.["*"] || "";
-      const box = extractInfoboxBlock(wikitext);
-      if (!box) continue;
+        const rawParams = parseInfoboxParams(box.rawBlock);
+        const fullName = cleanWikiVal(rawParams["name"] || rawParams["fullname"] || rawParams["full_name"] || "") || p.title.replace(/\s*\([^)]*\)$/, "");
+        const normName = fullName.replace(/\s*\([^)]*\)\s*$/, "").replace(/\s+/g, " ").trim().toLowerCase();
+        const birthDate = extractBirthDate(rawParams["birth_date"] || "");
+        const nationality = cleanWikiVal(rawParams["nationality"] || rawParams["country"] || rawParams["birth_place"] || "").slice(0, 128) || null;
+        const currentTeam = cleanWikiVal(rawParams["currentclub"] || rawParams["current_team"] || rawParams["team"] || rawParams["club"] || "").slice(0, 255) || null;
+        const statusVal = cleanWikiVal(rawParams["status"] || "").toLowerCase();
+        const isActive = statusVal !== "retired" && statusVal !== "inactive" && !rawParams["death_date"];
+        const revid = p.revisions?.[0]?.revid || null;
+        const qid = p.pageprops?.wikibase_item || null;
 
-      const rawParams = parseInfoboxParams(box.rawBlock);
-      const fullName = cleanWikiVal(rawParams["name"] || rawParams["fullname"] || rawParams["full_name"] || "") || p.title.replace(/\s*\([^)]*\)$/, "");
-      const normName = fullName.replace(/\s*\([^)]*\)\s*$/, "").replace(/\s+/g, " ").trim().toLowerCase();
-      const birthDate = extractBirthDate(rawParams["birth_date"] || "");
-      const nationality = cleanWikiVal(rawParams["nationality"] || rawParams["country"] || rawParams["birth_place"] || "").slice(0, 128) || null;
-      const currentTeam = cleanWikiVal(rawParams["currentclub"] || rawParams["current_team"] || rawParams["team"] || rawParams["club"] || "").slice(0, 255) || null;
-      const statusVal = cleanWikiVal(rawParams["status"] || "").toLowerCase();
-      const isActive = statusVal !== "retired" && statusVal !== "inactive" && !rawParams["death_date"];
-      const revid = p.revisions?.[0]?.revid || null;
-      const qid = p.pageprops?.wikibase_item || null;
-
-      const upRes = await pool.query(
-        `INSERT INTO players (
-          justapedia_page_id, justapedia_title, normalized_name, full_name,
-          sport_id, sport_slug, infobox_template, wikidata_qid, nationality,
-          birth_date, current_team_name, is_active, last_revid
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-        ON CONFLICT (justapedia_title) DO UPDATE SET
-          last_revid = EXCLUDED.last_revid,
-          current_team_name = COALESCE(EXCLUDED.current_team_name, players.current_team_name),
-          updated_at = NOW()
-        RETURNING id`,
-        [p.pageid, p.title, normName, fullName, sp.id, sp.slug, box.templateName, qid, nationality, birthDate, currentTeam, isActive, revid]
-      );
-      const playerId = upRes.rows[0].id;
-      totalDiscovered++;
-
-      const existingJob = await pool.query(
-        "SELECT id FROM sync_jobs WHERE player_id = $1 AND status IN ('pending', 'running') LIMIT 1",
-        [playerId]
-      );
-      if (existingJob.rows.length === 0) {
-        await pool.query(
-          "INSERT INTO sync_jobs (player_id, justapedia_title, sport_slug, job_type, status, priority) VALUES ($1,$2,$3,'sync_stats','pending',$4)",
-          [playerId, p.title, sp.slug, isActive ? 8 : 3]
+        const upRes = await pool.query(
+          `INSERT INTO players (
+            justapedia_page_id, justapedia_title, normalized_name, full_name,
+            sport_id, sport_slug, infobox_template, wikidata_qid, nationality,
+            birth_date, current_team_name, is_active, last_revid
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+          ON CONFLICT (justapedia_title) DO UPDATE SET
+            last_revid = EXCLUDED.last_revid,
+            current_team_name = COALESCE(EXCLUDED.current_team_name, players.current_team_name),
+            updated_at = NOW()
+          RETURNING id`,
+          [p.pageid, p.title, normName, fullName, sp.id, sp.slug, box.templateName, qid, nationality, birthDate, currentTeam, isActive, revid]
         );
+        const playerId = upRes.rows[0].id;
+        totalDiscovered++;
+
+        const existingJob = await pool.query(
+          "SELECT id FROM sync_jobs WHERE player_id = $1 AND status IN ('pending', 'running') LIMIT 1",
+          [playerId]
+        );
+        if (existingJob.rows.length === 0) {
+          await pool.query(
+            "INSERT INTO sync_jobs (player_id, justapedia_title, sport_slug, job_type, status, priority) VALUES ($1,$2,$3,'sync_stats','pending',$4)",
+            [playerId, p.title, sp.slug, isActive ? 8 : 3]
+          );
+        }
       }
-    }
-  }
+    })
+  );
+
+  await pool.query(
+    "UPDATE bot_settings SET total_api_requests = total_api_requests + $1, last_discovery_at = NOW(), config = jsonb_set(COALESCE(config, '{}'::jsonb), '{discovery_tokens}', $2::jsonb) WHERE id = 1",
+    [sportsRes.rows.length * 2, JSON.stringify(tokens)]
+  );
 
   await logActivity("info", "discovery", `Discovered/refreshed ${totalDiscovered} player articles on Justapedia.`);
   return totalDiscovered;
@@ -433,7 +451,7 @@ function patchStatValuesInBlock(
 export async function processSportsJobBatch(
   operatorUsername: string,
   sessionToken?: string,
-  batchSize: number = 3
+  batchSize: number = 10
 ): Promise<{ processed: number; edited: number }> {
   const pool = getSportsPool();
   const cfgRes = await pool.query("SELECT is_running, emergency_stop, dry_run FROM bot_settings WHERE id = 1");
@@ -442,13 +460,17 @@ export async function processSportsJobBatch(
     return { processed: 0, edited: 0 };
   }
 
-  await pool.query("UPDATE bot_settings SET last_heartbeat_at = NOW() WHERE id = 1");
+  // Recover any stale running jobs older than 60s and update heartbeat
+  await Promise.all([
+    pool.query("UPDATE bot_settings SET last_heartbeat_at = NOW() WHERE id = 1"),
+    pool.query("UPDATE sync_jobs SET status = 'pending', started_at = NULL WHERE status = 'running' AND started_at < NOW() - INTERVAL '60 seconds'"),
+  ]);
 
   const claimRes = await pool.query(
     `UPDATE sync_jobs SET status = 'running', started_at = NOW()
      WHERE id IN (
        SELECT id FROM sync_jobs WHERE status = 'pending'
-       ORDER BY priority DESC, scheduled_at ASC
+       ORDER BY (CASE WHEN sport_slug IN ('baseball', 'ice-hockey') THEN 1 ELSE 0 END) DESC, priority DESC, scheduled_at ASC
        LIMIT $1
        FOR UPDATE SKIP LOCKED
      )
@@ -458,8 +480,7 @@ export async function processSportsJobBatch(
 
   const jobs = claimRes.rows;
   if (jobs.length === 0) {
-    // Auto-discover if queue is empty
-    await runSportsDiscovery(null, 4);
+    await runSportsDiscovery(null, 8);
     return { processed: 0, edited: 0 };
   }
 
@@ -467,115 +488,115 @@ export async function processSportsJobBatch(
   let edited = 0;
 
   try {
-    for (const job of jobs) {
-      try {
-        const pRes = await pool.query("SELECT * FROM players WHERE id = $1", [job.player_id]);
-        const player = pRes.rows[0];
-        if (!player) {
-          await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
-          continue;
-        }
+    await Promise.allSettled(
+      jobs.map(async (job) => {
+        try {
+          const pRes = await pool.query("SELECT * FROM players WHERE id = $1", [job.player_id]);
+          const player = pRes.rows[0];
+          if (!player) {
+            await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
+            return;
+          }
 
-        const ext = await fetchExternalStatsForPlayer(player);
-        if (!ext) {
-          await pool.query("UPDATE players SET last_sync_at = NOW() WHERE id = $1", [player.id]);
-          await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
-          continue;
-        }
+          const ext = await fetchExternalStatsForPlayer(player);
+          if (!ext) {
+            await pool.query("UPDATE players SET last_sync_at = NOW() WHERE id = $1", [player.id]);
+            await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
+            return;
+          }
 
-        // Record stats in PostgreSQL
-        await pool.query(
-          `INSERT INTO player_statistics (
-            player_id, sport_slug, scope, season_label, competition_name, team_name,
-            previous_stats, current_stats, source_provider, source_url, retrieved_at, updated_at
-          ) VALUES ($1,$2,'career','career',$3,'','{}'::jsonb,$4::jsonb,$5,$6,NOW(),NOW())
-          ON CONFLICT (player_id, scope, season_label, competition_name, team_name) DO UPDATE SET
-            previous_stats = player_statistics.current_stats,
-            current_stats = EXCLUDED.current_stats,
-            source_provider = EXCLUDED.source_provider,
-            source_url = EXCLUDED.source_url,
-            retrieved_at = NOW(),
-            updated_at = NOW()`,
-          [player.id, player.sport_slug, ext.competition, JSON.stringify(ext.stats), ext.sourceProvider, ext.sourceUrl]
-        );
-
-        await pool.query(
-          "UPDATE players SET match_status = 'matched', match_confidence = 0.90, last_sync_at = NOW() WHERE id = $1",
-          [player.id]
-        );
-
-        // Fetch live Justapedia wikitext
-        const pageData = await mwGet({
-          action: "query",
-          prop: "revisions",
-          titles: player.justapedia_title,
-          rvslots: "*",
-          rvprop: "content|ids|timestamp",
-        });
-        const page = Object.values(pageData?.query?.pages || {})[0] as any;
-        const wikitext: string = page?.revisions?.[0]?.slots?.main?.["*"] || page?.revisions?.[0]?.["*"] || "";
-        const revid = page?.revisions?.[0]?.revid || null;
-        const basetimestamp = page?.revisions?.[0]?.timestamp || undefined;
-
-        const box = extractInfoboxBlock(wikitext);
-        if (!box) {
-          await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
-          continue;
-        }
-
-        const { updatedBlock, changedFields } = patchStatValuesInBlock(box.rawBlock, player.sport_slug, ext.competition, ext.stats);
-        if (Object.keys(changedFields).length === 0) {
-          await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
-          await pool.query("UPDATE bot_settings SET last_successful_sync_at = NOW() WHERE id = 1");
-          continue;
-        }
-
-        const newWikitext = wikitext.slice(0, box.startIdx) + updatedBlock + wikitext.slice(box.endIdx);
-        const summary = `Bot: Updated career statistics using verified sports data. Source: ${ext.sourceProvider}`;
-
-        if (cfg.dry_run || !sessionToken) {
           await pool.query(
-            `INSERT INTO edit_history (
-              player_id, justapedia_title, justapedia_page_id, sport_slug,
-              old_revid, edit_summary, changed_fields, source_provider, source_url,
-              dry_run, status, operator_username
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,TRUE,'dry_run',$10)`,
-            [player.id, player.justapedia_title, player.justapedia_page_id, player.sport_slug, revid, summary, JSON.stringify(changedFields), ext.sourceProvider, ext.sourceUrl, operatorUsername]
+            `INSERT INTO player_statistics (
+              player_id, sport_slug, scope, season_label, competition_name, team_name,
+              previous_stats, current_stats, source_provider, source_url, retrieved_at, updated_at
+            ) VALUES ($1,$2,'career','career',$3,'','{}'::jsonb,$4::jsonb,$5,$6,NOW(),NOW())
+            ON CONFLICT (player_id, scope, season_label, competition_name, team_name) DO UPDATE SET
+              previous_stats = player_statistics.current_stats,
+              current_stats = EXCLUDED.current_stats,
+              source_provider = EXCLUDED.source_provider,
+              source_url = EXCLUDED.source_url,
+              retrieved_at = NOW(),
+              updated_at = NOW()`,
+            [player.id, player.sport_slug, ext.competition, JSON.stringify(ext.stats), ext.sourceProvider, ext.sourceUrl]
           );
-          await pool.query("UPDATE sync_jobs SET status = 'completed', proposed_summary = $1, source_provider = $2, source_url = $3, completed_at = NOW() WHERE id = $4", [summary, ext.sourceProvider, ext.sourceUrl, job.id]);
-          await pool.query("UPDATE bot_settings SET last_successful_sync_at = NOW() WHERE id = 1");
-          await logActivity("info", "dry_run", `[DRY RUN] Verified update for '${player.justapedia_title}' (${Object.keys(changedFields).join(", ")}).`, player.sport_slug, player.justapedia_title);
-        } else {
-          const saveRes = await executeJustapediaEdit(sessionToken, {
-            title: player.justapedia_title,
-            wikitext: newWikitext,
-            summary,
-            basetimestamp,
-            is_minor: true,
-            is_bot: true,
+
+          await pool.query(
+            "UPDATE players SET match_status = 'matched', match_confidence = 0.90, last_sync_at = NOW() WHERE id = $1",
+            [player.id]
+          );
+
+          const pageData = await mwGet({
+            action: "query",
+            prop: "revisions",
+            titles: player.justapedia_title,
+            rvslots: "*",
+            rvprop: "content|ids|timestamp",
           });
+          const page = Object.values(pageData?.query?.pages || {})[0] as any;
+          const wikitext: string = page?.revisions?.[0]?.slots?.main?.["*"] || page?.revisions?.[0]?.["*"] || "";
+          const revid = page?.revisions?.[0]?.revid || null;
+          const basetimestamp = page?.revisions?.[0]?.timestamp || undefined;
+
+          const box = extractInfoboxBlock(wikitext);
+          if (!box) {
+            await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
+            return;
+          }
+
+          const { updatedBlock, changedFields } = patchStatValuesInBlock(box.rawBlock, player.sport_slug, ext.competition, ext.stats);
+          if (Object.keys(changedFields).length === 0) {
+            await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
+            await pool.query("UPDATE bot_settings SET last_successful_sync_at = NOW() WHERE id = 1");
+            return;
+          }
+
+          const newWikitext = wikitext.slice(0, box.startIdx) + updatedBlock + wikitext.slice(box.endIdx);
+          const summary = `Bot: Updated career statistics using verified sports data. Source: ${ext.sourceProvider}`;
+
+          if (cfg.dry_run || !sessionToken) {
+            await pool.query(
+              `INSERT INTO edit_history (
+                player_id, justapedia_title, justapedia_page_id, sport_slug,
+                old_revid, edit_summary, changed_fields, source_provider, source_url,
+                dry_run, status, operator_username
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,TRUE,'dry_run',$10)`,
+              [player.id, player.justapedia_title, player.justapedia_page_id, player.sport_slug, revid, summary, JSON.stringify(changedFields), ext.sourceProvider, ext.sourceUrl, operatorUsername]
+            );
+            await pool.query("UPDATE sync_jobs SET status = 'completed', proposed_summary = $1, source_provider = $2, source_url = $3, completed_at = NOW() WHERE id = $4", [summary, ext.sourceProvider, ext.sourceUrl, job.id]);
+            await pool.query("UPDATE bot_settings SET last_successful_sync_at = NOW() WHERE id = 1");
+            await logActivity("info", "dry_run", `[DRY RUN] Verified update for '${player.justapedia_title}' (${Object.keys(changedFields).join(", ")}).`, player.sport_slug, player.justapedia_title);
+          } else {
+            const saveRes = await executeJustapediaEdit(sessionToken, {
+              title: player.justapedia_title,
+              wikitext: newWikitext,
+              summary,
+              basetimestamp,
+              is_minor: true,
+              is_bot: true,
+            });
+            await pool.query(
+              `INSERT INTO edit_history (
+                player_id, justapedia_title, justapedia_page_id, sport_slug,
+                old_revid, new_revid, diff_url, edit_summary, changed_fields, source_provider, source_url,
+                dry_run, status, operator_username
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,FALSE,'published',$12)`,
+              [player.id, player.justapedia_title, player.justapedia_page_id, player.sport_slug, revid, saveRes.revid || null, saveRes.diff_url || null, summary, JSON.stringify(changedFields), ext.sourceProvider, ext.sourceUrl, operatorUsername]
+            );
+            await pool.query("UPDATE players SET last_edit_at = NOW(), last_revid = $1 WHERE id = $2", [saveRes.revid || revid, player.id]);
+            await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
+            await pool.query("UPDATE bot_settings SET last_successful_sync_at = NOW() WHERE id = 1");
+            edited++;
+            await logActivity("success", "edit", `Published stats update on '${player.justapedia_title}' (rev ${saveRes.revid}).`, player.sport_slug, player.justapedia_title);
+          }
+        } catch (jobErr: any) {
+          await pool.query("UPDATE sync_jobs SET status = 'failed', attempts = attempts + 1, error_message = $1 WHERE id = $2", [jobErr?.message || "Job failed", job.id]);
           await pool.query(
-            `INSERT INTO edit_history (
-              player_id, justapedia_title, justapedia_page_id, sport_slug,
-              old_revid, new_revid, diff_url, edit_summary, changed_fields, source_provider, source_url,
-              dry_run, status, operator_username
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,FALSE,'published',$12)`,
-            [player.id, player.justapedia_title, player.justapedia_page_id, player.sport_slug, revid, saveRes.revid || null, saveRes.diff_url || null, summary, JSON.stringify(changedFields), ext.sourceProvider, ext.sourceUrl, operatorUsername]
+            "INSERT INTO failed_jobs (sync_job_id, player_id, justapedia_title, sport_slug, stage, error_type, error_message) VALUES ($1,$2,$3,$4,'sync_stats','Error',$5)",
+            [job.id, job.player_id, job.justapedia_title, job.sport_slug, jobErr?.message || "Job failed"]
           );
-          await pool.query("UPDATE players SET last_edit_at = NOW(), last_revid = $1 WHERE id = $2", [saveRes.revid || revid, player.id]);
-          await pool.query("UPDATE sync_jobs SET status = 'completed', completed_at = NOW() WHERE id = $1", [job.id]);
-          await pool.query("UPDATE bot_settings SET last_successful_sync_at = NOW() WHERE id = 1");
-          edited++;
-          await logActivity("success", "edit", `Published stats update on '${player.justapedia_title}' (rev ${saveRes.revid}).`, player.sport_slug, player.justapedia_title);
         }
-      } catch (jobErr: any) {
-        await pool.query("UPDATE sync_jobs SET status = 'failed', attempts = attempts + 1, error_message = $1 WHERE id = $2", [jobErr?.message || "Job failed", job.id]);
-        await pool.query(
-          "INSERT INTO failed_jobs (sync_job_id, player_id, justapedia_title, sport_slug, stage, error_type, error_message) VALUES ($1,$2,$3,$4,'sync_stats','Error',$5)",
-          [job.id, job.player_id, job.justapedia_title, job.sport_slug, jobErr?.message || "Job failed"]
-        );
-      }
-    }
+      })
+    );
   } finally {
     await pool.query("UPDATE bot_settings SET active_workers = 0 WHERE id = 1");
   }

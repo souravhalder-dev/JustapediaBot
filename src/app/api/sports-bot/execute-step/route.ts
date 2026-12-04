@@ -28,7 +28,7 @@ export async function POST(req: NextRequest) {
       if (ah.startsWith("Bearer ")) sessionToken = ah.slice(7).trim();
     }
 
-    const result = await processSportsJobBatch(auth.session.sub, sessionToken, 3);
+    const result = await processSportsJobBatch(auth.session.sub, sessionToken, 10);
     return NextResponse.json({ success: true, ...result });
   } catch (err: any) {
     return NextResponse.json(

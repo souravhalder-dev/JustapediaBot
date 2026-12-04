@@ -143,28 +143,36 @@ export default function SportsStatsBotDashboard() {
     return () => clearInterval(t);
   }, [fetchStatus]);
 
-  // Continuous serverless execution loop while BOT ON is active
+  // High-speed continuous execution loop while BOT ON is active
   useEffect(() => {
     const running = Boolean(data?.settings?.is_running && !data?.settings?.emergency_stop);
     if (!running || !sessionToken) return;
 
     let cancelled = false;
-    const stepTimer = setInterval(async () => {
-      if (cancelled) return;
-      try {
-        await fetch("/api/sports-bot/execute-step", {
-          method: "POST",
-          headers: { Authorization: `Bearer ${sessionToken}` },
-        });
-        if (!cancelled) await fetchStatus();
-      } catch {
-        // ignore transient step errors
+    const runFastLoop = async () => {
+      while (!cancelled) {
+        let processed = 0;
+        try {
+          const res = await fetch("/api/sports-bot/execute-step", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${sessionToken}` },
+          });
+          if (res.ok) {
+            const j = await res.json();
+            processed = j.processed || 0;
+          }
+          if (!cancelled) await fetchStatus();
+        } catch {
+          // ignore transient step errors
+        }
+        if (cancelled) break;
+        await new Promise((r) => setTimeout(r, processed > 0 ? 150 : 1200));
       }
-    }, 5000);
+    };
 
+    runFastLoop();
     return () => {
       cancelled = true;
-      clearInterval(stepTimer);
     };
   }, [data?.settings?.is_running, data?.settings?.emergency_stop, sessionToken, fetchStatus]);
 
